@@ -109,6 +109,7 @@ main {
 .parallax{
     pointer-events: none;
     transition: 0.45s cubic-bezier(.21,.42,.36,.99);
+    will-change: transform;
 }
 .bg-img {
   position: absolute;
@@ -602,6 +603,9 @@ img { pointer-events: none; }
 html, body { overflow-x: hidden; }
 header { overflow: hidden; }
 main { overflow: clip; }
+
+/* load gate: nothing shows until every image is decoded and the intro starts */
+html:not(.ready) main, html:not(.ready) .text { visibility: hidden; }
 
 @media (max-width: 768px) {
   main { height: 100vh; height: 100svh; }

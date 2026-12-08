@@ -9,43 +9,84 @@ function setScale() {
   root.setProperty("--cx", small ? "55px" : "0px");
 }
 setScale();
-window.addEventListener("resize", () => { setScale(); update(window.innerWidth / 2 + xvalue); });
+window.addEventListener("resize", () => { setScale(); cacheLefts(); update(window.innerWidth / 2 + xvalue); });
 
 const parallax_el = document.querySelectorAll(".parallax");
+
+// each layer's left only changes on resize: read it once here, not on every mousemove
+function cacheLefts() {
+  parallax_el.forEach((el) => { el._left = parseFloat(getComputedStyle(el).left); });
+}
+cacheLefts();
+
+// coalesce pointer events into one update per animation frame
+let pendingCursor = null;
+function requestUpdate(cursorPosition) {
+  if (pendingCursor === null) {
+    requestAnimationFrame(() => { const c = pendingCursor; pendingCursor = null; update(c); });
+  }
+  pendingCursor = cursorPosition;
+}
 
 let xvalue = 0,
   yvalue = 0;
 
 let rotatedegree = 0;
 
+// layers start low (translateY 0%) and rise to -50% on mouse activity once their own pop-in has finished
+function rise() {
+  let any = false;
+  parallax_el.forEach((el) => {
+    if (el._popped && !el._risen) { el._risen = true; any = true; }
+  });
+  if (any) requestUpdate(window.innerWidth / 2 + xvalue);
+}
+
+let lastCursor = 0;
 function update(cursorPosition){
-    parallax_el.forEach((el) => {
+    lastCursor = cursorPosition;
+    parallax_el.forEach((el) => place(el, cursorPosition));
+}
+
+function place(el, cursorPosition){
     let speedx = el.dataset.speedx;
     let speedy = el.dataset.speedy;
     let speedz = el.dataset.speedz;
     let rotatespeed=el.dataset.rotation;
    
     let isInLeft =
-      parseFloat(getComputedStyle(el).left) < window.innerWidth / 2 ? 1 : -1;
+      el._left < window.innerWidth / 2 ? 1 : -1;
 
     let zvalue =
-      (cursorPosition - parseFloat(getComputedStyle(el).left)) * isInLeft * 0.1;
+      (cursorPosition - el._left) * isInLeft * 0.1;
 
     el.style.transform = `translateX(calc(-50% + ${xvalue * speedx}px)) 
-    translateY(calc(-50% + ${yvalue * speedy}px)) 
+    translateY(calc(${el._risen ? "-50%" : "0%"} + ${yvalue * speedy}px)) 
     perspective(2300px) translateZ(${zvalue * speedz}px) 
     rotateY(${rotatedegree*rotatespeed}deg) `;
-  });
-};
+}
 
-update(0);
+// gsap rewrites the transform with its own function list; a transition that starts from that list can't interpolate
+// function by function and falls back to matrix blends, which keep every layer restyled each frame while the mouse moves.
+// Once a layer's own pop-in is over, write our own transform back with no transition so later transitions match.
+function settle(el) {
+  el.style.transition = "none";
+  place(el, lastCursor);
+  void el.offsetHeight;
+  el.style.transition = "";
+}
+
+["mouseover", "pointerenter", "mousedown", "click", "wheel"].forEach((ev) =>
+  window.addEventListener(ev, () => rise(), { passive: true })
+);
 
 window.addEventListener("mousemove", (e) => {
   xvalue = e.clientX - window.innerWidth / 2;
   yvalue = e.clientY - window.innerHeight / 2;
    rotatedegree = (xvalue / (window.innerWidth / 2)) * 20;
 
-   update(e.clientX);
+   rise();
+   requestUpdate(e.clientX);
 
 });
 
@@ -53,19 +94,37 @@ window.addEventListener("mousemove", (e) => {
 
 // gsap library for animation 
 
+// load gate: start the original intro only once every image and font is ready
+let started = false;
+function startIntro() {
+  if (started) return;
+  started = true;
+
+// write the low transform and the hidden start state now, with no transition, so they are settled before the reveal
+parallax_el.forEach((el) => { el.style.transition = "none"; });
+update(0);
+gsap.set(".parallax", { opacity: 0, scale: 1.2 });
+void document.body.offsetHeight;
+parallax_el.forEach((el) => { el.style.transition = ""; });
+
 let tl = gsap.timeline();
 
 tl.set(".parallax", { opacity: 0, scale: 1.2 })
-  .to(".parallax", {
+  .addLabel("pop");
+
+// same random stagger as before, one tween per layer so each layer knows when its own pop-in ends
+const popDelay = gsap.utils.distribute({ amount: 2, from: "random" });
+parallax_el.forEach((el, i, all) => {
+  tl.to(el, {
     opacity: 1,
     scale: 1,
     duration: 1.5,
     ease: "power2.out",
-    stagger: {
-      amount: 2,
-      from: "random",
-    },
-  })
+    onComplete: () => { settle(el); el._popped = true; el._poppedAt = performance.now(); },
+  }, "pop+=" + popDelay(i, el, all));
+});
+
+tl
   .from(
     ".text h2",
     {
@@ -86,6 +145,37 @@ tl.set(".parallax", { opacity: 0, scale: 1.2 })
     },
     "-=0.8"
   );
+
+  // touch has no hover: when the intro ends, each layer rises with its own pop-in timing
+  const coarse = window.matchMedia("(pointer: coarse)").matches;
+  tl.eventCallback("onComplete", () => {
+    if (!coarse) return;
+    const els = Array.from(parallax_el).filter((el) => el._popped);
+    const first = Math.min(...els.map((el) => el._poppedAt));
+    els.forEach((el) => setTimeout(() => {
+      if (el._risen) return;
+      el._risen = true;
+      update(window.innerWidth / 2 + xvalue);
+    }, el._poppedAt - first));
+  });
+  if (coarse) window.addEventListener("touchstart", rise, { once: true, passive: true });
+
+  // hold the timeline while hidden so the 0.45s CSS transition from the initial
+  // state to opacity 0 / scale 1.2 settles unseen, then reveal and play
+  tl.pause();
+  setTimeout(() => {
+    document.documentElement.classList.add("ready");
+    tl.play();
+  }, 600);
+}
+
+const imgsReady = Array.from(document.querySelectorAll("main img")).map((img) =>
+  img.decode().catch(() => {})
+);
+Promise.race([
+  Promise.all([...imgsReady, document.fonts.ready]),
+  new Promise((r) => setTimeout(r, 8000)),
+]).then(startIntro);
 
 
 // header: hamburger toggle (small screens)
@@ -114,7 +204,8 @@ if (window.matchMedia("(pointer: coarse)").matches && "DeviceOrientationEvent" i
     xvalue += (tx - xvalue) * 0.12;
     yvalue += (ty - yvalue) * 0.12;
     rotatedegree = (xvalue / (window.innerWidth / 2)) * 20;
-    update(window.innerWidth / 2 + xvalue);
+    rise();
+    requestUpdate(window.innerWidth / 2 + xvalue);
   };
   let tiltOn = false;
   const startTilt = () => {
